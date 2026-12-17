@@ -168,6 +168,12 @@ if resuming:
 if args.fp8:
     if device_type != "cuda":
         print0("Warning: FP8 training requires CUDA, ignoring --fp8 flag")
+    elif torch.cuda.get_device_capability() < (8, 9):
+        # e4m3 (fp8e4nv) needs Ada/Hopper tensor cores; on Ampere et al. the
+        # Triton kernels fail deep inside torch.compile with a cryptic
+        # "type fp8e4nv not supported in this architecture" error.
+        cap = torch.cuda.get_device_capability()
+        print0(f"Warning: FP8 training requires Ada/Hopper (SM >= 8.9), this GPU is SM {cap[0]}{cap[1]}. Ignoring --fp8 flag")
     else:
         # our custom fp8 is simpler than torchao, written for exact API compatibility
         from nanochat.fp8 import Float8LinearConfig, convert_to_float8_training

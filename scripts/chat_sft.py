@@ -12,13 +12,14 @@ torchrun --standalone --nproc_per_node=8 -m scripts.chat_sft -- --device-batch-s
 import gc
 import argparse
 import os
+import json
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import time
 import wandb
 import torch
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_token_bytes
-from nanochat.checkpoint_manager import save_checkpoint, load_model, load_optimizer_state
+from nanochat.checkpoint_manager import save_checkpoint, load_model, load_optimizer_state, find_largest_model
 from nanochat.loss_eval import evaluate_bpb
 import torch.distributed as dist
 from nanochat.flash_attention import HAS_FA3
@@ -41,6 +42,8 @@ parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (e
 parser.add_argument("--model-tag", type=str, default=None, help="model tag to load from")
 parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
 parser.add_argument("--load-optimizer", type=int, default=1, help="warm-start optimizer from pretrained checkpoint (0=no, 1=yes)")
+parser.add_argument("--save-every", type=int, default=50, help="save every N optimizer steps (-1 disables periodic saves)")
+parser.add_argument("--resume", action="store_true", help="resume the latest complete SFT checkpoint, if available")
 # Training horizon
 parser.add_argument("--num-iterations", type=int, default=-1, help="number of optimization steps (-1 = full epoch)")
 # Batch sizes (default: inherit from pretrained checkpoint)
@@ -90,8 +93,36 @@ wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-sf
 if not HAS_FA3:
     print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback. Training will be less efficient.")
 
-# Load the model and tokenizer
-model, tokenizer, meta = load_model("base", device, phase="train", model_tag=args.model_tag, step=args.model_step)
+# A ready marker is published only after every rank has saved its files.
+resume_step = None
+resume_dir = None
+if args.resume:
+    sft_root = os.path.join(get_base_dir(), "chatsft_checkpoints")
+    if os.path.isdir(sft_root) and os.listdir(sft_root):
+        tag = args.model_tag or find_largest_model(sft_root)
+        resume_dir = os.path.join(sft_root, tag)
+        if os.path.isdir(resume_dir):
+            steps = [int(name[6:-5]) for name in os.listdir(resume_dir)
+                     if name.startswith("ready_") and name.endswith(".json")]
+            if steps:
+                resume_step = max(steps)
+                args.model_tag = tag
+
+resuming = resume_step is not None
+model, tokenizer, meta = load_model("sft" if resuming else "base", device, phase="train",
+                                    model_tag=args.model_tag, step=resume_step if resuming else args.model_step)
+resume_state = None
+if resuming:
+    if meta["world_size"] != ddp_world_size:
+        raise ValueError("SFT resume requires the same number of workers")
+    # Preserve the training recipe; logging/evaluation/save frequency may be changed.
+    for name in ("max_seq_len", "device_batch_size", "total_batch_size", "embedding_lr",
+                 "unembedding_lr", "matrix_lr", "init_lr_frac", "warmup_ratio",
+                 "warmdown_ratio", "final_lr_frac", "num_iterations", "mmlu_epochs", "gsm8k_epochs"):
+        setattr(args, name, meta["user_config"][name])
+    resume_state = torch.load(os.path.join(resume_dir, f"state_{resume_step:06d}_rank{ddp_rank}.pt"),
+                              map_location="cpu", weights_only=True)
+    print0(f"Resuming SFT from step {resume_step}")
 
 # Inherit training hyperparameters from pretrained checkpoint (None = inherit, explicit value = override)
 pretrain_user_config = meta.get("user_config", {})
@@ -136,15 +167,19 @@ optimizer = model.setup_optimizer(unembedding_lr=args.unembedding_lr, embedding_
 # pretrained values. Since pretraining warmdown brings LRs to ~0, we must save and
 # restore our fresh SFT LRs after loading.
 base_dir = get_base_dir()
-if args.load_optimizer:
-    optimizer_data = load_optimizer_state("base", device, rank=ddp_rank, model_tag=args.model_tag, step=args.model_step)
+if args.load_optimizer or resuming:
+    optimizer_data = load_optimizer_state("sft" if resuming else "base", device, rank=ddp_rank,
+                                          model_tag=args.model_tag, step=resume_step if resuming else args.model_step)
+    if resuming and optimizer_data is None:
+        raise FileNotFoundError("SFT optimizer shard is missing")
     if optimizer_data is not None:
         base_lrs = [group["lr"] for group in optimizer.param_groups]
         optimizer.load_state_dict(optimizer_data)
         del optimizer_data
-        for group, base_lr in zip(optimizer.param_groups, base_lrs):
-            group["lr"] = base_lr
-        print0("Loaded optimizer state from pretrained checkpoint (momentum buffers only, LRs reset)")
+        if not resuming:
+            for group, base_lr in zip(optimizer.param_groups, base_lrs):
+                group["lr"] = base_lr
+        print0("Loaded SFT optimizer state" if resuming else "Loaded optimizer state from pretrained checkpoint (momentum buffers only, LRs reset)")
     else:
         print0("WARNING: optimizer checkpoint not found, starting with fresh optimizer (slightly worse)")
 
@@ -154,9 +189,12 @@ if scaler is not None:
     print0("GradScaler enabled for fp16 training")
 
 # Override the initial learning rate as a fraction of the base learning rate
-for group in optimizer.param_groups:
-    group["lr"] = group["lr"] * args.init_lr_frac
-    group["initial_lr"] = group["lr"]
+if not resuming:
+    for group in optimizer.param_groups:
+        group["lr"] = group["lr"] * args.init_lr_frac
+        group["initial_lr"] = group["lr"]
+user_config = vars(args).copy()
+train_data_state = {}
 
 # SFT data mixture and DataLoader
 train_tasks = [
@@ -201,17 +239,27 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
     epoch = 1
     it = 0  # iteration counter
 
+    if split == "train" and resume_state is not None:
+        saved = resume_state["data"]
+        conv_buffer = saved["conv_buffer"]
+        cursor, consumed, epoch, it = (saved[key] for key in ("cursor", "consumed", "epoch", "it"))
+
     def refill_buffer():
         nonlocal cursor, epoch
         while len(conv_buffer) < buffer_size:
             conversation = dataset[cursor]
-            ids, mask = tokenizer.render_conversation(conversation)
-            conv_buffer.append((ids, mask))
+            # truncate to max_seq_len so every conversation can fit inside a row
+            # (otherwise conversations longer than the row stay in the buffer forever)
+            ids, mask = tokenizer.render_conversation(conversation, max_tokens=args.max_seq_len)
             cursor += ddp_world_size
             if cursor >= dataset_size:
                 cursor = cursor % dataset_size
                 epoch += 1
                 # Note: last_step is now triggered based on consumption, not fetching
+            if sum(mask) == 0:
+                # truncation left no supervised assistant tokens; skip it
+                continue
+            conv_buffer.append((ids, mask))
 
     while True:
         rows = []
@@ -295,6 +343,8 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
             if content_len < row_capacity:
                 targets[i, content_len-1:] = -1
 
+        if split == "train":
+            train_data_state.update(conv_buffer=conv_buffer, cursor=cursor, consumed=consumed, epoch=epoch, it=it)
         yield inputs, targets
 
 train_loader = sft_data_generator_bos_bestfit("train")
@@ -321,12 +371,30 @@ def get_muon_momentum(it):
 
 # -----------------------------------------------------------------------------
 # Training loop
-x, y = next(train_loader) # prefetch the very first batch of data
+if resuming:
+    x, y = (resume_state[key].to(device) for key in ("x", "y"))
+    train_data_state.update(resume_state["data"])
+    last_step = resume_state["last_step"]
+    approx_progress = resume_state["progress"]
+    current_epoch = resume_state["current_epoch"]
+    torch.set_rng_state(resume_state["rng"])
+    if device_type == "cuda":
+        torch.cuda.set_rng_state(resume_state["cuda_rng"], device)
+    if scaler is not None:
+        scaler.load_state_dict(resume_state["scaler"])
+else:
+    x, y = next(train_loader) # prefetch the very first batch of data
 min_val_bpb = float("inf")
 smooth_train_loss = 0 # EMA of training loss
 ema_beta = 0.9 # EMA decay factor
 total_training_time = 0 # total wall-clock time of training
-step = 0
+step = resume_step if resuming else 0
+val_bpb = None
+if resuming:
+    progress = resume_state["progress"]
+    min_val_bpb = resume_state["min_val_bpb"]
+    smooth_train_loss = resume_state["smooth_train_loss"]
+    total_training_time = resume_state["total_training_time"]
 while True:
     flops_so_far = num_flops_per_token * args.total_batch_size * step
 
@@ -335,6 +403,60 @@ while True:
         last_step_tensor = torch.tensor(last_step, dtype=torch.int32, device=device)
         dist.all_reduce(last_step_tensor, op=dist.ReduceOp.MAX)
         last_step = bool(last_step_tensor.item())
+
+    # Save before evaluation, which may take a long time on a single GPU.
+    if (last_step or (args.save_every > 0 and step > 0 and step % args.save_every == 0)) and step != resume_step:
+        output_dirname = args.model_tag if args.model_tag else f"d{depth}" # e.g. d12
+        checkpoint_dir = os.path.join(base_dir, "chatsft_checkpoints", output_dirname)
+        state_path = os.path.join(checkpoint_dir, f"state_{step:06d}_rank{ddp_rank}.pt")
+        os.makedirs(checkpoint_dir, exist_ok=True)
+        marker = os.path.join(checkpoint_dir, f"ready_{step:06d}.json")
+        if master_process and os.path.exists(marker):
+            os.remove(marker)
+        if ddp:
+            dist.barrier()
+        torch.save({
+            "data": train_data_state, "x": x.cpu(), "y": y.cpu(),
+            "last_step": last_step, "progress": progress, "current_epoch": current_epoch,
+            "min_val_bpb": min_val_bpb, "smooth_train_loss": smooth_train_loss,
+            "total_training_time": total_training_time,
+            "rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state(device) if device_type == "cuda" else None,
+            "scaler": scaler.state_dict() if scaler is not None else None,
+        }, state_path)
+        save_checkpoint(
+            checkpoint_dir,
+            step,
+            orig_model.state_dict(),
+            optimizer.state_dict(),
+            {
+                "step": step,
+                "world_size": ddp_world_size,
+                "training_complete": last_step,
+                "val_bpb": val_bpb, # most recent evaluation (saving precedes evaluation)
+                "model_config": {
+                    "sequence_len": args.max_seq_len,
+                    "vocab_size": tokenizer.get_vocab_size(),
+                    "n_layer": depth,
+                    "n_head": model.config.n_head,
+                    "n_kv_head": model.config.n_kv_head,
+                    "n_embd": model.config.n_embd,
+                    "window_pattern": model.config.window_pattern,
+                },
+                "user_config": user_config, # inputs to the training script
+            },
+            rank=ddp_rank,
+        )
+
+        if ddp:
+            dist.barrier()
+        if master_process:
+            marker = os.path.join(checkpoint_dir, f"ready_{step:06d}.json")
+            with open(marker + ".tmp", "w") as f:
+                json.dump({"step": step}, f)
+            os.replace(marker + ".tmp", marker)
+        if ddp:
+            dist.barrier()
 
     # once in a while: evaluate the val bpb (all ranks participate)
     if last_step or (args.eval_every > 0 and step % args.eval_every == 0):
@@ -388,31 +510,6 @@ while True:
         })
         model.train()
 
-    # save checkpoint at the end of the run (all ranks participate so each saves its optimizer shard)
-    if last_step:
-        output_dirname = args.model_tag if args.model_tag else f"d{depth}" # e.g. d12
-        checkpoint_dir = os.path.join(base_dir, "chatsft_checkpoints", output_dirname)
-        save_checkpoint(
-            checkpoint_dir,
-            step,
-            orig_model.state_dict(),
-            optimizer.state_dict(),
-            {
-                "step": step,
-                "val_bpb": val_bpb, # loss at last step
-                "model_config": {
-                    "sequence_len": args.max_seq_len,
-                    "vocab_size": tokenizer.get_vocab_size(),
-                    "n_layer": depth,
-                    "n_head": model.config.n_head,
-                    "n_kv_head": model.config.n_kv_head,
-                    "n_embd": model.config.n_embd,
-                    "window_pattern": model.config.window_pattern,
-                },
-                "user_config": user_config, # inputs to the training script
-            },
-            rank=ddp_rank,
-        )
 
     if last_step:
         break

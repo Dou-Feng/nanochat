@@ -9,6 +9,7 @@ For details of how the dataset was prepared, see `repackage_data_reference.py`.
 
 import os
 import argparse
+import threading
 import time
 import requests
 import pyarrow.parquet as pq
@@ -20,11 +21,64 @@ from nanochat.common import get_base_dir
 # The specifics of the current pretraining dataset
 
 # The URL on the internet where the data is hosted and downloaded from on demand
-BASE_URL = "https://huggingface.co/datasets/karpathy/climbmix-400b-shuffle/resolve/main"
+# Override with NANOCHAT_DATA_URL to use a mirror, e.g.
+#   NANOCHAT_DATA_URL=https://hf-mirror.com/datasets/karpathy/climbmix-400b-shuffle/resolve/main
+BASE_URL = os.environ.get(
+    "NANOCHAT_DATA_URL",
+    "https://hf-mirror.com/datasets/karpathy/climbmix-400b-shuffle/resolve/main",
+)
 MAX_SHARD = 6542 # the last datashard is shard_06542.parquet
 index_to_filename = lambda index: f"shard_{index:05d}.parquet" # format of the filenames
 base_dir = get_base_dir()
 DATA_DIR = os.path.join(base_dir, "base_data_climbmix")
+
+# -----------------------------------------------------------------------------
+# Optional DNS-over-HTTPS resolution
+#
+# On some networks the system resolver returns poisoned answers for
+# huggingface.co, so the client dials an unrelated IP and the TLS handshake dies
+# with "certificate is not valid for 'huggingface.co'". Set NANOCHAT_DOH to a
+# DoH endpoint (e.g. https://1.1.1.1/dns-query) to resolve the download hosts in
+# this process and bypass the system resolver.
+
+DOH_URL = os.environ.get("NANOCHAT_DOH", "").strip()
+
+def _install_doh_resolver(doh_url, hosts):
+    import json
+    import socket
+    import urllib.parse
+    import urllib.request
+
+    orig_getaddrinfo = socket.getaddrinfo
+    cache = {}
+
+    def lookup(host):
+        if host not in cache:
+            url = f"{doh_url}?name={urllib.parse.quote(host)}&type=A"
+            request = urllib.request.Request(url, headers={"accept": "application/dns-json"})
+            with urllib.request.urlopen(request, timeout=10) as response:
+                payload = json.load(response)
+            ips = [a["data"] for a in payload.get("Answer", []) if a.get("type") == 1]
+            if not ips:
+                raise socket.gaierror(f"DoH returned no A record for {host}")
+            cache[host] = ips
+        return cache[host]
+
+    def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        if isinstance(host, str) and any(host == h or host.endswith("." + h) for h in hosts):
+            addresses = []
+            for ip in lookup(host):
+                addresses.append((socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, port)))
+                addresses.append((socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP, "", (ip, port)))
+            return addresses
+        return orig_getaddrinfo(host, port, family, type, proto, flags)
+
+    socket.getaddrinfo = getaddrinfo
+
+if DOH_URL:
+    import urllib.parse
+    _doh_hosts = {urllib.parse.urlsplit(BASE_URL).hostname, "hf.co"}
+    _install_doh_resolver(DOH_URL, _doh_hosts)
 
 # -----------------------------------------------------------------------------
 # These functions are useful utilities to other modules, can/should be imported
@@ -82,7 +136,7 @@ def parquets_iter_batched(split, start=0, step=1):
 
 # -----------------------------------------------------------------------------
 def download_single_file(index):
-    """ Downloads a single file index, with some backoff """
+    """ Downloads a single file index, resuming partial downloads on retry """
 
     # Construct the local filepath for this file and skip if it already exists
     filename = index_to_filename(index)
@@ -93,37 +147,46 @@ def download_single_file(index):
 
     # Construct the remote URL for this file
     url = f"{BASE_URL}/{filename}"
+    temp_path = filepath + ".tmp"
     print(f"Downloading {filename}...")
 
-    # Download with retries
-    max_attempts = 5
+    # Download with retries. Partial data is kept in .tmp and resumed with a
+    # Range request, so a dropped connection costs one chunk, not the whole file.
+    max_attempts = 10
     for attempt in range(1, max_attempts + 1):
+        have = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
+        headers = {"Range": f"bytes={have}-"} if have else {}
         try:
-            response = requests.get(url, stream=True, timeout=30)
-            response.raise_for_status()
-            # Write to temporary file first
-            temp_path = filepath + f".tmp"
-            with open(temp_path, 'wb') as f:
+            response = requests.get(url, stream=True, headers=headers, timeout=(30, 120))
+            if have and response.status_code == 206:
+                mode = "ab"  # resuming: append
+                content_length = None
+            else:
+                response.raise_for_status()
+                if have:
+                    print(f"Server ignored resume for {filename}, restarting from 0")
+                mode = "wb"  # fresh download
+                content_length = response.headers.get("Content-Length")
+            with open(temp_path, mode) as f:
                 for chunk in response.iter_content(chunk_size=1024 * 1024):  # 1MB chunks
                     if chunk:
                         f.write(chunk)
+            # Sanity check: did we get the full file?
+            size = os.path.getsize(temp_path)
+            if content_length is not None and size < int(content_length):
+                raise IOError(f"incomplete download: {size}/{content_length} bytes")
             # Move temp file to final location
-            os.rename(temp_path, filepath)
+            os.replace(temp_path, filepath)
             print(f"Successfully downloaded {filename}")
             return True
 
         except (requests.RequestException, IOError) as e:
+            have = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
             print(f"Attempt {attempt}/{max_attempts} failed for {filename}: {e}")
-            # Clean up any partial files
-            for path in [filepath + f".tmp", filepath]:
-                if os.path.exists(path):
-                    try:
-                        os.remove(path)
-                    except:
-                        pass
-            # Try a few times with exponential backoff: 2^attempt seconds
+            print(f"  keeping {have} bytes, will resume from there")
+            # Try a few times with exponential backoff: 2^attempt seconds (capped)
             if attempt < max_attempts:
-                wait_time = 2 ** attempt
+                wait_time = min(2 ** attempt, 32)
                 print(f"Waiting {wait_time} seconds before retry...")
                 time.sleep(wait_time)
             else:
@@ -132,6 +195,48 @@ def download_single_file(index):
 
     return False
 
+
+# -----------------------------------------------------------------------------
+# Progress reporting
+
+SHARD_BYTES_ESTIMATE = 92e6 # observed size of a ClimbMix shard (~92 MB)
+
+def _dir_stats():
+    """ (number of finished shards, total bytes including partial .tmp files) """
+    done, total_bytes = 0, 0
+    try:
+        names = os.listdir(DATA_DIR)
+    except FileNotFoundError:
+        return 0, 0
+    for name in names:
+        if not (name.endswith(".parquet") or name.endswith(".tmp")):
+            continue
+        try:
+            total_bytes += os.path.getsize(os.path.join(DATA_DIR, name))
+        except OSError:
+            continue
+        if name.endswith(".parquet"):
+            done += 1
+    return done, total_bytes
+
+def print_progress(total_shards, stop_event, interval=10.0):
+    """ Print one progress line every `interval` seconds while downloads run """
+    start_time, start_bytes = time.time(), _dir_stats()[1]
+    expected = total_shards * SHARD_BYTES_ESTIMATE
+    while not stop_event.wait(interval):
+        done, size = _dir_stats()
+        elapsed = time.time() - start_time
+        rate = (size - start_bytes) / elapsed if elapsed > 0 else 0.0
+        if rate > 0:
+            eta = max(expected - size, 0.0) / rate
+            eta_str = f"{int(eta // 3600)}h{int(eta % 3600 // 60):02d}m"
+        else:
+            eta_str = "?"
+        print(
+            f"[dataset] {done}/{total_shards} shards | {size / 1e9:.2f}/{expected / 1e9:.1f} GB "
+            f"| {rate / 1e6:.2f} MB/s | ETA {eta_str}",
+            flush=True,
+        )
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Download pretraining dataset shards")
@@ -152,8 +257,17 @@ if __name__ == "__main__":
     print(f"Downloading {len(ids_to_download)} shards using {args.num_workers} workers...")
     print(f"Target directory: {DATA_DIR}")
     print()
-    with Pool(processes=args.num_workers) as pool:
-        results = pool.map(download_single_file, ids_to_download)
+    stop_progress = threading.Event()
+    progress_thread = threading.Thread(
+        target=print_progress, args=(len(ids_to_download), stop_progress), daemon=True
+    )
+    progress_thread.start()
+    try:
+        with Pool(processes=args.num_workers) as pool:
+            results = pool.map(download_single_file, ids_to_download)
+    finally:
+        stop_progress.set()
+        progress_thread.join(timeout=2)
 
     # Report results
     successful = sum(1 for success in results if success)

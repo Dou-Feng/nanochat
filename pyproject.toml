@@ -40,6 +40,13 @@ torch = [
     { index = "pytorch-cu128", extra = "gpu" },
 ]
 
+# Tsinghua mirror as default PyPI source
+[[tool.uv.index]]
+name = "tsinghua"
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
+
+# PyTorch indexes
 [[tool.uv.index]]
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
@@ -47,7 +54,7 @@ explicit = true
 
 [[tool.uv.index]]
 name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
+url = "https://mirror.sjtu.edu.cn/pytorch-wheels/cu128/"
 explicit = true
 
 [project.optional-dependencies]

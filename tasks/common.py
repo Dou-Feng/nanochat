@@ -7,8 +7,10 @@ Example tasks: MMLU, ARC-Easy, ARC-Challenge, GSM8K, HumanEval, SmolTalk.
 
 import os
 import json
+import time
 import random
 import urllib.request
+import urllib.error
 
 import numpy as np
 import pyarrow as pa
@@ -42,6 +44,90 @@ class HubDataset:
         return row
 
 
+def _hub_endpoints():
+    """Ordered list of HuggingFace endpoints to try (env override first, then mirror, then official)."""
+    endpoints = []
+    env = os.environ.get("HF_ENDPOINT")
+    if env:
+        endpoints.append(env.rstrip("/"))
+    for endpoint in ("https://hf-mirror.com", "https://huggingface.co"):
+        if endpoint not in endpoints:
+            endpoints.append(endpoint)
+    return endpoints
+
+
+# Some mirrors (hf-mirror behind Cloudflare) reject the default Python-urllib user agent
+_HUB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+
+
+def _hub_get_bytes(url, timeout=30, retries=3):
+    last_exc = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": _HUB_USER_AGENT})
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                return response.read()
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403, 404):
+                raise
+            last_exc = e
+        except Exception as e:
+            last_exc = e
+        print(f"[hub] GET {url} failed ({last_exc}); retry {attempt + 1}/{retries}")
+        time.sleep(min(2 ** attempt, 4))
+    raise last_exc
+
+
+def _hub_shard_url(endpoint, repo_id, subset, split, shard_index):
+    if endpoint == "https://huggingface.co":
+        return f"{endpoint}/api/datasets/{repo_id}/parquet/{subset}/{split}/{shard_index}.parquet"
+    # mirrors expose the same auto-converted parquet export via the resolve endpoint
+    return f"{endpoint}/datasets/{repo_id}/resolve/refs%2Fconvert%2Fparquet/{subset}/{split}/{shard_index:04d}.parquet"
+
+
+def _hub_download_file(url, path, timeout=60, retries=100):
+    """Download url to path, streaming with resume support and retries."""
+    tmp_path = path + ".tmp"
+    last_exc = None
+    for attempt in range(retries):
+        try:
+            have = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
+            headers = {"User-Agent": _HUB_USER_AGENT}
+            if have > 0:
+                headers["Range"] = f"bytes={have}-"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                total = None
+                content_range = response.headers.get("Content-Range")
+                if content_range and "/" in content_range:
+                    total = int(content_range.rsplit("/", 1)[1])
+                elif response.headers.get("Content-Length") is not None and have == 0:
+                    total = int(response.headers["Content-Length"])
+                if have > 0 and response.status == 200:
+                    # server ignored Range header, restart from scratch
+                    have = 0
+                mode = "ab" if have > 0 else "wb"
+                with open(tmp_path, mode) as f:
+                    while True:
+                        chunk = response.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+            if total is not None and os.path.getsize(tmp_path) != total:
+                raise IOError(f"incomplete download: {os.path.getsize(tmp_path)}/{total} bytes")
+            os.replace(tmp_path, path)
+            return
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403, 404):
+                raise
+            last_exc = e
+        except Exception as e:
+            last_exc = e
+        print(f"[hub] download {url} failed ({last_exc}); retry {attempt + 1}/{retries}")
+        time.sleep(min(2 ** min(attempt, 3), 8))
+    raise last_exc
+
+
 def load_hub_dataset(repo_id, subset="default", split="train"):
     """
     Minimal stand-in for HuggingFace datasets.load_dataset(repo_id, subset, split=split).
@@ -60,17 +146,39 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
             # only a single rank acquires the lock and downloads, the others block
             # here and then skip the download because they recheck the manifest
             if not os.path.exists(manifest_path):
-                listing_url = f"https://huggingface.co/api/datasets/{repo_id}/parquet/{subset}/{split}"
-                with urllib.request.urlopen(listing_url) as response:
-                    shard_urls = json.loads(response.read())
+                endpoints = _hub_endpoints()
+                # 1) get the shard listing from whichever endpoint answers
+                shard_urls = None
+                last_exc = None
+                for endpoint in endpoints:
+                    try:
+                        listing_url = f"{endpoint}/api/datasets/{repo_id}/parquet/{subset}/{split}"
+                        shard_urls = json.loads(_hub_get_bytes(listing_url))
+                        break
+                    except Exception as e:
+                        last_exc = e
+                        print(f"[hub] listing via {endpoint} failed: {e}")
+                if shard_urls is None:
+                    raise last_exc
+                # 2) download each shard, failing over between endpoints
                 filenames = []
-                for shard_index, shard_url in enumerate(shard_urls):
+                for shard_index in range(len(shard_urls)):
                     filename = f"{shard_index:05d}.parquet"
-                    print(f"Downloading {shard_url} ...")
-                    with urllib.request.urlopen(shard_url) as response:
-                        content = response.read()
-                    with open(os.path.join(shards_dir, filename), "wb") as f:
-                        f.write(content)
+                    shard_path = os.path.join(shards_dir, filename)
+                    if not (os.path.exists(shard_path) and os.path.getsize(shard_path) > 0):
+                        last_exc = None
+                        for endpoint in endpoints:
+                            try:
+                                url = _hub_shard_url(endpoint, repo_id, subset, split, shard_index)
+                                print(f"Downloading {url} ...")
+                                _hub_download_file(url, shard_path)
+                                last_exc = None
+                                break
+                            except Exception as e:
+                                last_exc = e
+                                print(f"[hub] shard {shard_index} via {endpoint} failed: {e}")
+                        if last_exc is not None:
+                            raise last_exc
                     filenames.append(filename)
                 with open(manifest_path, "w") as f:
                     json.dump(filenames, f)
