@@ -26,7 +26,7 @@
 
 ## 第 1 周 · 12/17–12/23 · 读懂 nanochat：从训练到推理
 
-- [ ] 周四｜追踪 Transformer 前向。沿 runs/speedrun.sh 找到模型配置，读 nanochat/gpt.py 的 GPT.forward、Block 和 CausalSelfAttention。用小张量标注 Q、K、V 和 logits 形状，独立写一个单层因果 Transformer 块。
+- [ ] 周四｜追踪 Transformer 前向。沿 runs/speedrun.sh 找到模型配置，读 nanochat/gpt.py 的 GPT.forward、Block 和 CausalSelfAttention。用小张量标注 Q、K、V 和 logits 形状，独立写一个单层因果 Transformer 块。选修：给掩码加滑动窗口 `(i−j) ≤ w`，与 nanochat/flash_attention.py 的 `_sdpa_attention` 对齐；叠 1 层和 3 层短窗口，扰动 token 0，验证受影响位置约为 k·w。
 - [ ] 周五｜从文本到训练样本。读 nanochat/tokenizer.py 和 dataloader.py，追踪 BOS、分词、打包及目标右移一位的对应关系。给昨天的块加 token 与位置嵌入、输出头，跑通最小 GPT，手算参数量并核对。
 - [ ] 周六｜跑通一次训练更新。读 scripts/base_train.py 和 nanochat/optim.py，找到 loss 缩放、梯度累积、参数更新与清零。用最小 GPT 对比一个整批和两个等长微批的梯度，解释误差。
 - [ ] 周一｜追踪推理与 KV Cache。沿 scripts/chat_cli.py → nanochat/engine.py → GPT.forward 跟踪一次 prefill 和两步 decode。记录缓存位置、形状与停止条件。按 d12 配置手算每 token 的 KV 字节数。用下方命令试跑基线。

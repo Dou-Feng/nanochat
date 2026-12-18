@@ -58,7 +58,7 @@ Inference is sequential: append the sampled token, run again, use only `logits[:
 General options: stop, left-truncate, KV eviction (+ attention sinks), summarize, extend context with RoPE scaling and fine-tuning.
 
 nanochat:
-- Every layer has a sliding window (L = 2048, S = 768) (`gpt.py:287-315`), so past 2048 tokens the oldest tokens just drop out of view.
+- Every layer has a sliding window (L = 2048, S = 512) (`gpt.py:287-315`), so past 2048 tokens the oldest tokens just drop out of view. S = `ceil(L/512)*128` (≈ L/4, rounded up to the FA3 tile size); the "→ 768" comment at `gpt.py:302` is wrong. The d12 speedrun uses `--window-pattern L`, so S is unused there.
 - RoPE is precomputed to 10× `sequence_len` (`gpt.py:197`). Beyond that, the assertion at `gpt.py:463` crashes. This is the hard limit.
 - The KV cache is sized `prompt + max_tokens` and never evicted (`engine.py:209`). `chat_cli` never trims the conversation.
 - Quality guess (untested): relative distances stay in the trained range, but BOS (the attention sink) scrolls out of view.
